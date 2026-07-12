@@ -4,7 +4,7 @@
 import Foundation
 
 #if canImport(CTailscale)
-    import CTailscale
+import CTailscale
 #endif
 
 /// ConnectionState indicates the state of individual TSConnection instances
@@ -105,7 +105,7 @@ public actor OutgoingConnection {
         }
 
         let bytesWritten = data.withUnsafeBytes { bytes in
-            Darwin.write(conn, bytes.baseAddress, bytes.count)
+            System.write(conn, bytes.baseAddress, bytes.count)
         }
         
         if bytesWritten != data.count {
