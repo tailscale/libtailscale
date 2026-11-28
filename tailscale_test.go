@@ -68,6 +68,12 @@ func TestGetRemoteAddr(t *testing.T) {
 	tsnetctest.RunTestGetRemoteAddr(t)
 }
 
+// TestFunnelNoCertDomains checks that tailscale_enable_funnel_to_localhost_plaintext_http1
+// returns an error, rather than panicking, when the node has no cert domains.
+func TestFunnelNoCertDomains(t *testing.T) {
+	tsnetctest.RunTestFunnelNoCertDomains(t)
+}
+
 // TestSocketpairCloexec checks that socketpair returns both ends
 // close-on-exec, so that spawned processes cannot inherit the
 // listener and connection fds.
