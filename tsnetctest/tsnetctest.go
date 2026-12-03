@@ -159,6 +159,43 @@ int close_conn() {
 	return 0;
 }
 
+// test_funnel_no_cert_domains checks that enabling funnel on a node
+// whose tailnet has no HTTPS cert domains fails with an error instead
+// of crashing the process.
+int test_funnel_no_cert_domains() {
+	if (err == NULL) {
+		err = calloc(errlen, 1);
+	}
+	tailscale s = tailscale_new();
+	if (tailscale_set_control_url(s, control_url) != 0) {
+		return set_err(s, 'a');
+	}
+	if (tailscale_set_dir(s, tmps1) != 0) {
+		return set_err(s, 'b');
+	}
+	if (tailscale_set_logfd(s, -1) != 0) {
+		return set_err(s, 'c');
+	}
+	if (tailscale_up(s) != 0) {
+		return set_err(s, 'd');
+	}
+	int ret = tailscale_enable_funnel_to_localhost_plaintext_http1(s, 8080);
+	if (ret == 0) {
+		snprintf(err, errlen, "funnel enabled without cert domains");
+		return 1;
+	}
+	char msg[256] = {0};
+	tailscale_errmsg(s, msg, sizeof msg - 1);
+	if (msg[0] == '\0') {
+		snprintf(err, errlen, "funnel failed (%d) with empty errmsg", ret);
+		return 1;
+	}
+	if (tailscale_close(s) != 0) {
+		return set_err(s, 'e');
+	}
+	return 0;
+}
+
 tailscale sa, sb, sc;
 char* tmpsa = NULL;
 char* tmpsb = NULL;
@@ -390,6 +427,35 @@ func RunTestConn(t *testing.T) {
 	}
 
 	if C.close_conn() != 0 {
+		t.Fatal(C.GoString(C.err))
+	}
+}
+
+// RunTestFunnelNoCertDomains runs the C-side test_funnel_no_cert_domains.
+func RunTestFunnelNoCertDomains(t *testing.T) {
+	netns.SetEnabled(false)
+	t.Cleanup(func() {
+		netns.SetEnabled(true)
+	})
+
+	derpLogf := logger.Discard
+	if *verboseDERP {
+		derpLogf = t.Logf
+	}
+	derpMap := integration.RunDERPAndSTUN(t, derpLogf, "127.0.0.1")
+	control := &testcontrol.Server{
+		DERPMap: derpMap,
+	}
+	control.HTTPTestServer = httptest.NewUnstartedServer(control)
+	control.HTTPTestServer.Start()
+	t.Cleanup(control.HTTPTestServer.Close)
+	C.control_url = C.CString(control.HTTPTestServer.URL)
+
+	tmp := filepath.Join(t.TempDir(), "s1")
+	os.MkdirAll(tmp, 0755)
+	C.tmps1 = C.CString(tmp)
+
+	if C.test_funnel_no_cert_domains() != 0 {
 		t.Fatal(C.GoString(C.err))
 	}
 }
