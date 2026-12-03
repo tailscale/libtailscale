@@ -326,6 +326,71 @@ func TsnetListen(sd C.int, network, addr *C.char, listenerOut *C.int) C.int {
 	return 0
 }
 
+// acceptRecvmsg matches syscall.Recvmsg. recvAcceptRecord takes it as a
+// parameter so tests can inject short reads and EINTR.
+type acceptRecvmsg func(fd int, p, oob []byte, flags int) (n, oobn, recvflags int, from syscall.Sockaddr, err error)
+
+// recvAcceptRecord reads one framed accept record (see listenAddrLen)
+// from listenerFd. The record's remote IP comes back as addr and the
+// connection fd received over SCM_RIGHTS as connFd.
+//
+// A short read is completed by further reads. The control message can
+// arrive with any of them (on Linux it rides with the first bytes), so
+// the control buffer is kept for the whole record and every read's
+// SCM_RIGHTS fds are collected. On error every collected fd is closed;
+// on success ownership of the one fd passes to the caller.
+func recvAcceptRecord(listenerFd int, recv acceptRecvmsg) (addr string, connFd int, err error) {
+	data := make([]byte, listenAddrLen)
+	cbuf := make([]byte, unix.CmsgLen(int(unsafe.Sizeof((C.int)(0)))))
+	var fds []int
+	defer func() {
+		for _, fd := range fds {
+			syscall.Close(fd)
+		}
+	}()
+
+	var n int
+	for n < len(data) {
+		nn, oobn, _, _, err := recv(listenerFd, data[n:], cbuf, recvFlags)
+		if err == syscall.EINTR {
+			// The read was interrupted before it transferred
+			// anything, so the record is still aligned.
+			continue
+		}
+		if err != nil {
+			return "", 0, err
+		}
+		if oobn > 0 {
+			scms, err := syscall.ParseSocketControlMessage(cbuf[:oobn])
+			if err != nil {
+				return "", 0, err
+			}
+			for i := range scms {
+				rights, err := syscall.ParseUnixRights(&scms[i])
+				if err != nil {
+					return "", 0, err
+				}
+				fds = append(fds, rights...)
+			}
+		}
+		if nn == 0 {
+			// EOF mid-record: the listener was closed on the C side.
+			return "", 0, fmt.Errorf("libtailscale: listener closed mid-record: got %d of %d bytes", n, len(data))
+		}
+		n += nn
+	}
+	if len(fds) != 1 {
+		return "", 0, fmt.Errorf("libtailscale: got %d FDs, want 1", len(fds))
+	}
+	addrLen := bytes.IndexByte(data, 0)
+	if addrLen < 0 {
+		addrLen = listenAddrLen
+	}
+	connFd = fds[0]
+	fds = nil // ownership passes to the caller
+	return string(data[:addrLen]), connFd, nil
+}
+
 //export TsnetAccept
 func TsnetAccept(listenerFd C.int, connOut *C.int) C.int {
 	listeners.mu.Lock()
@@ -346,59 +411,18 @@ func TsnetAccept(listenerFd C.int, connOut *C.int) C.int {
 	// MSG_WAITALL. The FIFO never serves a later record's bytes first,
 	// so each accept consumes exactly one record, even concurrently or
 	// after EINTR.
-	data := make([]byte, listenAddrLen)
-	cbuf := make([]byte, unix.CmsgLen(int(unsafe.Sizeof((C.int)(0)))))
-	var n, oobn int
-	for n < len(data) {
-		buf := data[n:]
-		if n > 0 {
-			// the cmsg rode with the record's first byte; only the tail remains
-			cbuf = nil
-		}
-		nn, on, _, _, err := syscall.Recvmsg(int(listenerFd), buf, cbuf, recvFlags)
-		n += nn
-		if nn > 0 {
-			oobn = on
-		}
-		if err == syscall.EINTR {
-			continue // partial bytes stay record-aligned, keep draining
-		}
-		if err != nil {
-			return ln.s.recErr(err)
-		}
-		if nn == 0 {
-			// EOF mid-record: the listener was closed on the C side.
-			return ln.s.recErr(fmt.Errorf("libtailscale: listener closed mid-record: got %d of %d bytes", n, len(data)))
-		}
-	}
-
-	scms, err := syscall.ParseSocketControlMessage(cbuf[:oobn])
+	addr, fd, err := recvAcceptRecord(int(listenerFd), syscall.Recvmsg)
 	if err != nil {
 		return ln.s.recErr(err)
 	}
-	if len(scms) != 1 {
-		return ln.s.recErr(fmt.Errorf("libtailscale: got %d control messages, want 1", len(scms)))
-	}
-	fds, err := syscall.ParseUnixRights(&scms[0])
-	if err != nil {
-		return ln.s.recErr(err)
-	}
-	if len(fds) != 1 {
-		return ln.s.recErr(fmt.Errorf("libtailscale: got %d FDs, want 1", len(fds)))
-	}
-	fd := C.int(fds[0])
-	closeOnExec(int(fd))
+	closeOnExec(fd)
 
 	// the entry must exist before C can learn this fd number
-	addrLen := bytes.IndexByte(data, 0)
-	if addrLen < 0 {
-		addrLen = listenAddrLen
-	}
 	ln.mu.Lock()
-	ln.m[fd] = string(data[:addrLen])
+	ln.m[C.int(fd)] = addr
 	ln.mu.Unlock()
 
-	*connOut = fd
+	*connOut = C.int(fd)
 
 	return 0
 }
