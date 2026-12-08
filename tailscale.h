@@ -204,7 +204,8 @@ extern int tailscale_status_json(tailscale sd, char** json_out);
 //
 // Returns:
 // 	0     - success
-// 	-1    - other error, details printed to the tsnet logger
+// 	EBADF - sd is not a valid tailscale
+// 	-1    - other error, call tailscale_errmsg for details
 extern int tailscale_enable_funnel_to_localhost_plaintext_http1(tailscale sd, int localhostPort);
 
 // tailscale_errmsg writes the details of the last error to buf.
