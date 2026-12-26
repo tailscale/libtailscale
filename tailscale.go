@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -65,6 +66,105 @@ type listener struct {
 	// m maps the fd number C holds for an accepted connection (not our
 	// sender-side number; recvmsg installs a new one) to its remote IP.
 	m map[C.int]string
+	// pending holds our copies of the connection fds that were sent
+	// over the socketpair and that TsnetAccept has not received yet,
+	// in send order. On Darwin, a socket whose only reference is an
+	// in-flight SCM_RIGHTS message can have its receive buffer
+	// flushed by the kernel. The receiver then gets a valid fd that
+	// reads EOF. Keeping our copy open until the receiver has its own
+	// prevents that.
+	pending []int
+	// sending reports whether sendConn is between queueing the last
+	// fd in pending and the return of its Sendmsg call. closePending
+	// leaves that fd open in pending, and sendConn closes it.
+	sending bool
+	// closed is set when the listener is torn down. No fd is added to
+	// pending after that.
+	closed bool
+}
+
+// newListener returns a listener that serves ln's connections to C
+// over fd, the Go side of the listener socketpair.
+func newListener(s *server, ln net.Listener, fd int) *listener {
+	return &listener{s: s, ln: ln, fd: fd, m: map[C.int]string{}}
+}
+
+// errListenerClosed is returned by sendConn after closePending.
+var errListenerClosed = errors.New("libtailscale: listener closed")
+
+// sendConn sends rec and connFd over the listener socketpair as one
+// accept record. It takes ownership of connFd. On success, connFd
+// stays open in l.pending until releaseSent or closePending closes it.
+// On failure, connFd is closed.
+func (l *listener) sendConn(connFd int, rec []byte) error {
+	// connFd is queued before the send so that TsnetAccept never
+	// receives a record whose fd is not in l.pending yet.
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		syscall.Close(connFd)
+		return errListenerClosed
+	}
+	l.pending = append(l.pending, connFd)
+	l.sending = true
+	l.mu.Unlock()
+
+	// l.mu is not held here: Sendmsg blocks while the socketpair
+	// buffer is full.
+	err := syscall.Sendmsg(l.fd, rec, syscall.UnixRights(connFd), nil, 0)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sending = false
+	if err == nil && !l.closed {
+		return nil
+	}
+
+	// Either Sendmsg failed and delivered nothing, or closePending
+	// ran during the send and left connFd open. In both cases connFd
+	// is still the last entry, unless TsnetAccept has already
+	// received the record and released it.
+	if n := len(l.pending); n > 0 && l.pending[n-1] == connFd {
+		l.pending = l.pending[:n-1]
+		syscall.Close(connFd)
+	}
+	if err == nil {
+		err = errListenerClosed
+	}
+	return err
+}
+
+// releaseSent closes our copy of the oldest connection fd in
+// l.pending. TsnetAccept calls it once for each record it has
+// received. Records are received in send order, so the fd closed here
+// belongs to a record that some TsnetAccept call has already received.
+func (l *listener) releaseSent() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.pending) == 0 {
+		return
+	}
+	syscall.Close(l.pending[0])
+	l.pending = l.pending[1:]
+}
+
+// closePending marks l closed and closes our copies of the connection
+// fds that TsnetAccept never received. If sendConn is sending an fd,
+// closePending leaves that fd for sendConn to close, so that Sendmsg
+// never runs on a closed fd number.
+func (l *listener) closePending() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	fds := l.pending
+	l.pending = nil
+	if n := len(fds); l.sending && n > 0 {
+		l.pending = fds[n-1:]
+		fds = fds[:n-1]
+	}
+	for _, fd := range fds {
+		syscall.Close(fd)
+	}
 }
 
 // listenAddrLen is the size of the fixed-size, NUL-padded record that
@@ -253,7 +353,7 @@ func TsnetListen(sd C.int, network, addr *C.char, listenerOut *C.int) C.int {
 	if listeners.m == nil {
 		listeners.m = map[C.int]*listener{}
 	}
-	listener := &listener{s: s, ln: ln, fd: sp, m: map[C.int]string{}}
+	listener := newListener(s, ln, sp)
 	listeners.m[fdC] = listener
 	listeners.mu.Unlock()
 
@@ -265,6 +365,7 @@ func TsnetListen(sd C.int, network, addr *C.char, listenerOut *C.int) C.int {
 		if tsLn, ok := listeners.m[fdC]; ok && tsLn.ln == ln {
 			delete(listeners.m, fdC)
 			syscall.Close(sp)
+			tsLn.closePending()
 		}
 		listeners.mu.Unlock()
 
@@ -307,18 +408,13 @@ func TsnetListen(sd C.int, network, addr *C.char, listenerOut *C.int) C.int {
 			var addrRec [listenAddrLen]byte
 			copy(addrRec[:], ip)
 
-			rights := syscall.UnixRights(int(connFd))
-			err = syscall.Sendmsg(sp, addrRec[:], rights, nil, 0)
-			if err != nil {
-				// a failed sendmsg delivered nothing (sp being closed is
-				// handled by the read goroutine above)
-				if s.s.Logf != nil {
+			if err := listener.sendConn(int(connFd), addrRec[:]); err != nil {
+				// sp being closed is handled by the read goroutine above
+				if s.s.Logf != nil && err != errListenerClosed {
 					s.s.Logf("libtailscale.accept: sendmsg failed: %v", err)
 				}
 				netConn.Close()
 			}
-
-			syscall.Close(int(connFd)) // now owned by recvmsg
 		}
 	}()
 
@@ -371,6 +467,10 @@ func TsnetAccept(listenerFd C.int, connOut *C.int) C.int {
 			return ln.s.recErr(fmt.Errorf("libtailscale: listener closed mid-record: got %d of %d bytes", n, len(data)))
 		}
 	}
+
+	// The record's fd is installed in this process now, so the
+	// sender's copy is no longer needed.
+	ln.releaseSent()
 
 	scms, err := syscall.ParseSocketControlMessage(cbuf[:oobn])
 	if err != nil {
