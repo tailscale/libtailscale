@@ -232,12 +232,13 @@ int ga_ip4(tailscale s, char* buf, size_t buflen) {
 	return 0;
 }
 
-// test_getremoteaddr exercises the accept path under fd-number reuse:
+// run_accept_loop exercises the accept path under fd-number reuse:
 // two client nodes alternate dialing a server node, each announcing
 // its own tailnet IP on the connection, and the server checks that
 // tailscale_getremoteaddr reports exactly the announced address for
-// every accepted connection.
-int test_getremoteaddr() {
+// every accepted connection. The server waits accept_delay_us
+// microseconds after each dial before it calls tailscale_accept.
+int run_accept_loop(int nconns, useconds_t accept_delay_us) {
 	int ret;
 	char msg[256];
 	char ipbuf[128];
@@ -276,7 +277,7 @@ int test_getremoteaddr() {
 		return set_err(sa, 'g');
 	}
 
-	for (int i = 0; i < 200; i++) {
+	for (int i = 0; i < nconns; i++) {
 		tailscale client = (i % 2) ? sc : sb;
 		char* ip = (i % 2) ? ipc : ipb;
 
@@ -292,6 +293,10 @@ int test_getremoteaddr() {
 		if (write(w, ip, iplen) != (ssize_t)iplen) {
 			snprintf(err, errlen, "conn %d: short write: errno %d (%s)", i, errno, strerror(errno));
 			return 1;
+		}
+
+		if (accept_delay_us > 0) {
+			usleep(accept_delay_us);
 		}
 
 		tailscale_conn r;
@@ -345,6 +350,16 @@ int test_getremoteaddr() {
 		return 1;
 	}
 	return 0;
+}
+
+int test_getremoteaddr() {
+	return run_accept_loop(200, 0);
+}
+
+// test_accept_delayed leaves each connection's fd in flight on the
+// listener socketpair for 5ms before tailscale_accept receives it.
+int test_accept_delayed() {
+	return run_accept_loop(40, 5000);
 }
 */
 import "C"
@@ -462,6 +477,17 @@ func RunTestFunnelNoCertDomains(t *testing.T) {
 
 // RunTestGetRemoteAddr runs the C-side test_getremoteaddr.
 func RunTestGetRemoteAddr(t *testing.T) {
+	runAcceptLoop(t, func() bool { return C.test_getremoteaddr() == 0 })
+}
+
+// RunTestAcceptDelayed runs the C-side test_accept_delayed.
+func RunTestAcceptDelayed(t *testing.T) {
+	runAcceptLoop(t, func() bool { return C.test_accept_delayed() == 0 })
+}
+
+// runAcceptLoop starts a test control server for the three nodes that
+// run_accept_loop uses, then runs test and fails t if it returns false.
+func runAcceptLoop(t *testing.T, test func() bool) {
 	// Corp#4520: don't use netns for tests.
 	netns.SetEnabled(false)
 	t.Cleanup(func() {
@@ -491,7 +517,7 @@ func RunTestGetRemoteAddr(t *testing.T) {
 	C.tmpsb = C.CString(filepath.Join(tmp, "gb"))
 	C.tmpsc = C.CString(filepath.Join(tmp, "gc"))
 
-	if C.test_getremoteaddr() != 0 {
+	if !test() {
 		t.Fatal(C.GoString(C.err))
 	}
 }
